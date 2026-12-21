@@ -22,10 +22,12 @@ fn main() -> anyhow::Result<()> {
         Ok(())
     };
 
-    let resolve_cef_dir = |location: &Path| -> anyhow::Result<PathBuf> {
+    // The CEF directory, and whether this run wrote it (downloaded or installed it).
+    let resolve_cef_dir = |location: &Path| -> anyhow::Result<(PathBuf, bool)> {
         let cef_dir = location.join(os_arch.to_string());
 
-        if !fs::exists(&cef_dir)? {
+        let fetched = !fs::exists(&cef_dir)?;
+        if fetched {
             if env::var("NIX_CEF_BINARY").is_ok() {
                 download_cef::install_nix_cef(&cef_version, &cef_dir, false)?;
             } else {
@@ -51,39 +53,40 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        Ok(cef_dir)
+        Ok((cef_dir, fetched))
     };
 
-    let resolve_from_versioned = |configured_path: &Path| -> anyhow::Result<PathBuf> {
+    let resolve_from_versioned = |configured_path: &Path| -> anyhow::Result<(PathBuf, bool)> {
         let versioned_location = configured_path.join(&cef_version);
         let resolved = resolve_cef_dir(&versioned_location)?;
         println!(
             "Using versioned CEF path from environment: {}",
-            resolved.display()
+            resolved.0.display()
         );
-        check_archive(&resolved)?;
+        check_archive(&resolved.0)?;
         Ok(resolved)
     };
 
-    let download_to_versioned = |configured_path: &Path, reason: &str| -> anyhow::Result<PathBuf> {
-        let versioned_location = configured_path.join(&cef_version);
-        println!(
-            "{reason}, downloading archive to: {}",
-            versioned_location.display()
-        );
-        let resolved = resolve_cef_dir(&versioned_location)?;
-        println!("Using downloaded CEF path: {}", resolved.display());
-        Ok(resolved)
-    };
+    let download_to_versioned =
+        |configured_path: &Path, reason: &str| -> anyhow::Result<(PathBuf, bool)> {
+            let versioned_location = configured_path.join(&cef_version);
+            println!(
+                "{reason}, downloading archive to: {}",
+                versioned_location.display()
+            );
+            let resolved = resolve_cef_dir(&versioned_location)?;
+            println!("Using downloaded CEF path: {}", resolved.0.display());
+            Ok(resolved)
+        };
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
 
-    let cef_dir = if env::var("FLATPAK").is_ok() {
+    let (cef_dir, fetched) = if env::var("FLATPAK").is_ok() {
         let cef_path = String::from("/usr/lib");
         println!("Using CEF path from FLATPAK: {cef_path}");
         let cef_path = PathBuf::from(cef_path);
         check_archive(&cef_path)?;
-        cef_path
+        (cef_path, false)
     } else if let Ok(cef_path) = env::var("CEF_PATH") {
         let configured_path = PathBuf::from(cef_path);
         if fs::exists(&configured_path)? {
@@ -96,7 +99,7 @@ fn main() -> anyhow::Result<()> {
                     configured_path.display()
                 );
                 match check_archive(&configured_path) {
-                    Ok(()) => configured_path,
+                    Ok(()) => (configured_path, false),
                     Err(error) => download_to_versioned(
                         &configured_path,
                         &format!("CEF_PATH is invalid ({error})"),
@@ -121,8 +124,16 @@ fn main() -> anyhow::Result<()> {
 
     let cef_dir_str = cef_dir.to_string_lossy().into_owned();
 
-    // Re-run when the resolved CEF directory changes/deletes.
-    println!("cargo::rerun-if-changed={cef_dir_str}");
+    // Re-run when the CEF directory changes or goes, if it is one given to the build (CEF_PATH,
+    // FLATPAK) and was there before this run. Not one this run wrote: cargo takes its timestamp
+    // before the script runs, so a directory written after it reads as changed, and the next
+    // build reran this script and recompiled everything above it (cef, and every crate on it).
+    // Nor one in OUT_DIR, this script's own output, whose path is one target directory's alone:
+    // a target directory copied to another checkout would rerun it too. FLATPAK and CEF_PATH
+    // themselves are watched above.
+    if !fetched && !cef_dir.starts_with(&out_dir) {
+        println!("cargo::rerun-if-changed={cef_dir_str}");
+    }
 
     println!("cargo::metadata=CEF_DIR={cef_dir_str}");
     println!("cargo::rustc-link-search=native={cef_dir_str}");
